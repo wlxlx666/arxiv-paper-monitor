@@ -1,5 +1,6 @@
 import smtplib
 import base64
+import html as html_lib
 from datetime import datetime
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
@@ -8,6 +9,11 @@ import logging
 from config import Config
 
 logger = logging.getLogger(__name__)
+
+
+def _esc(value) -> str:
+    """HTML 转义，避免标题/摘要中的 < & 等字符破坏邮件结构"""
+    return html_lib.escape(str(value if value is not None else ''), quote=True)
 
 class EmailSender:
     def __init__(self):
@@ -70,7 +76,7 @@ class EmailSender:
     def _build_no_papers_html(self):
         """构建『无论文』的HTML邮件内容"""
         current_date = datetime.now().strftime('%Y年%m月%d日')
-        keywords = ', '.join(Config.SEARCH_KEYWORDS)
+        keywords = _esc(', '.join(Config.SEARCH_KEYWORDS))
 
         return f"""
         <!DOCTYPE html>
@@ -318,20 +324,21 @@ class EmailSender:
     def _paper_html_block(self, paper, top=False):
         """生成单篇论文的HTML卡片"""
         cls = 'top-paper' if top else 'paper'
-        keywords_str = ', '.join(paper.get('matched_keywords', ['未知']))
+        keywords_str = _esc(', '.join(paper.get('matched_keywords', ['未知'])))
+        authors_str = _esc(', '.join(paper['authors'][:3]) + ('等' if len(paper['authors']) > 3 else ''))
 
         block = f"""
             <div class="{cls}">
-                <div class="title">📄 {paper['title']}</div>
+                <div class="title">📄 {_esc(paper['title'])}</div>
                 <div class="meta">
-                    👥 作者: {', '.join(paper['authors'][:3])}{'等' if len(paper['authors']) > 3 else ''}<br>
-                    📅 发布时间: {paper['published']} | 📚 分类: {paper['primary_category']}<br>
+                    👥 作者: {authors_str}<br>
+                    📅 发布时间: {_esc(paper['published'])} | 📚 分类: {_esc(paper['primary_category'])}<br>
                     🏷️ <strong>命中关键词:</strong> <span class="kw">{keywords_str}</span>
                 </div>
         """
         if paper.get('reason'):
             block += f"""
-                <div class="reason">💡 <strong>AI 相关度:</strong> {paper['reason']} <span style="color:#e74c3c;">(重要性 {paper.get('importance', '?')}/5)</span></div>
+                <div class="reason">💡 <strong>AI 相关度:</strong> {_esc(paper['reason'])} <span style="color:#e74c3c;">(重要性 {_esc(paper.get('importance', '?'))}/5)</span></div>
             """
         block += self._author_profile_html(paper)
         block += self._figure1_html(paper, top)
@@ -339,7 +346,7 @@ class EmailSender:
             block += f"""
                 <div class="ai-summary">
                     <strong>🤖 AI 中文总结:</strong><br>
-                    {paper['ai_summary']}
+                    {_esc(paper['ai_summary'])}
                 </div>
             """
             if paper.get('highlights'):
@@ -348,10 +355,10 @@ class EmailSender:
                         <strong>✨ 亮点:</strong><br>
                 """
                 for h in paper['highlights']:
-                    block += f"• {h}<br>"
+                    block += f"• {_esc(h)}<br>"
                 block += "</div>"
         else:
-            abstract = paper['abstract'][:500] + ("..." if len(paper['abstract']) > 500 else "")
+            abstract = _esc(paper['abstract'][:500] + ("..." if len(paper['abstract']) > 500 else ""))
             block += f"""
                 <div class="abstract">
                     <strong>📝 摘要:</strong><br>
@@ -362,8 +369,8 @@ class EmailSender:
                 block += '<p style="color:#e67e22;font-size:13px;">⚠️ AI 总结失败，以上为原文摘要</p>'
         block += f"""
                 <div class="links">
-                    <a class="link" href="{paper['pdf_url']}">📥 下载PDF</a>
-                    <a class="link" href="{paper['arxiv_url']}">🔗 查看原文</a>
+                    <a class="link" href="{_esc(paper['pdf_url'])}">📥 下载PDF</a>
+                    <a class="link" href="{_esc(paper['arxiv_url'])}">🔗 查看原文</a>
                 </div>
             </div>
         """
@@ -374,9 +381,9 @@ class EmailSender:
         fig = paper.get('figure1')
         if not fig or not fig.get('content'):
             return ''
-        pid = paper.get('id', '0')
+        pid = _esc(paper.get('id', '0'))
         caption = fig.get('caption', '')
-        cap_html = f"<div style='color:#7f8c8d;font-size:12px;margin-top:4px;'><strong>图1:</strong> {caption}</div>" if caption else ""
+        cap_html = f"<div style='color:#7f8c8d;font-size:12px;margin-top:4px;'><strong>图1:</strong> {_esc(caption)}</div>" if caption else ""
         return f"""
             <div style="margin:10px 0; text-align:center;">
                 <img src="cid:fig1_{pid}" style="max-width:100%; border:1px solid #eee; border-radius:3px;" alt="图1">
@@ -418,15 +425,16 @@ class EmailSender:
 
         def rep_line(name):
             rep = (ap.get('representative_works') or {}).get(name)
+            safe_name = _esc(name)
             if rep and rep.get('title'):
-                year = rep.get('year') or '?'
-                cite = f", 引用{rep['citation_count']}" if rep.get('citation_count') else ''
+                year = _esc(rep.get('year') or '?')
+                cite = f", 引用{_esc(rep['citation_count'])}" if rep.get('citation_count') else ''
                 src = "SS" if rep.get('source') == 'semantic_scholar' else "arXiv"
-                return f"{name} → <em>{rep['title']}</em> ({year}{cite}) <span style='color:#95a5a6'>[{src}]</span>"
-            return f"{name} → <span style='color:#95a5a6'>未找到代表作</span>"
+                return f"{safe_name} → <em>{_esc(rep['title'])}</em> ({year}{cite}) <span style='color:#95a5a6'>[{src}]</span>"
+            return f"{safe_name} → <span style='color:#95a5a6'>未找到代表作</span>"
 
         if ap.get('first_affiliation'):
-            rows.append(f"🏛️ <strong>第一单位:</strong> {ap['first_affiliation']}")
+            rows.append(f"🏛️ <strong>第一单位:</strong> {_esc(ap['first_affiliation'])}")
         if ap.get('first_author'):
             rows.append("🧑‍🔬 <strong>第一作者:</strong> " + rep_line(ap['first_author']))
         for a in ap.get('co_first_authors', [])[:3]:
@@ -459,8 +467,8 @@ class EmailSender:
                     # 邮件发送成功后，忽略关闭连接时的错误
                     try:
                         server.quit()
-                    except:
-                        pass  # 忽略所有退出错误
+                    except Exception:
+                        pass
 
             elif "163.com" in sender:
                 with smtplib.SMTP('smtp.163.com', 587, timeout=30) as server:
@@ -469,7 +477,7 @@ class EmailSender:
                     server.send_message(msg)
                     try:
                         server.quit()
-                    except:
+                    except Exception:
                         pass
 
             else:
@@ -478,7 +486,7 @@ class EmailSender:
                     server.send_message(msg)
                     try:
                         server.quit()
-                    except:
+                    except Exception:
                         pass
 
         except Exception as e:
@@ -492,4 +500,3 @@ class EmailSender:
                 # 其他错误才真正抛出
                 print(f"❌ 真正的发送失败: {e}")
                 raise
-            raise

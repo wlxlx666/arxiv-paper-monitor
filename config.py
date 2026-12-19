@@ -15,6 +15,9 @@ class Config:
     # === AI 精读（DeepSeek）配置 ===
     DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
     DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
+    DEEPSEEK_BASE_URL = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
+    # 单次 LLM 请求超时（秒）
+    LLM_TIMEOUT = int(os.getenv("LLM_TIMEOUT", 120))
     # 每天挑选重要性最高的前 N 篇论文下载 PDF 全文精读
     PDF_READ_COUNT = int(os.getenv("PDF_READ_COUNT", 5))
     # 提取 PDF 前几页正文用于精读
@@ -27,6 +30,19 @@ class Config:
     SEMANTIC_SCHOLAR_TIMEOUT = int(os.getenv("SEMANTIC_SCHOLAR_TIMEOUT", 10))
     # 每篇论文最多查几个关键作者的代表作
     MAX_AUTHOR_PROFILES = int(os.getenv("MAX_AUTHOR_PROFILES", 5))
+
+    # === 并发与外部请求超时配置 ===
+    # 并发处理网络/LLM 任务的最大线程数
+    MAX_WORKERS = int(os.getenv("MAX_WORKERS", 16))
+    # arXiv API 查询超时（秒）
+    ARXIV_TIMEOUT = int(os.getenv("ARXIV_TIMEOUT", 60))
+    # PDF 下载超时（秒）
+    PDF_TIMEOUT = int(os.getenv("PDF_TIMEOUT", 60))
+
+    # === 跨天去重配置 ===
+    # 记录已成功推送过的论文 ID；时间窗口重叠时跳过旧论文，避免重复推送和重复调用 LLM
+    SEEN_IDS_FILE = os.getenv("SEEN_IDS_FILE", "state/seen_ids.json")
+    SEEN_IDS_MAX = int(os.getenv("SEEN_IDS_MAX", 2000))
 
     # === 图1提取配置 ===
     # 是否从 PDF 提取图1内嵌到邮件（Top 3 论文）

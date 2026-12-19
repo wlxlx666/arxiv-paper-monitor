@@ -1,7 +1,9 @@
 import json
 import logging
 import re
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import requests
 from llm_summarizer import LLMSummarizer
@@ -19,6 +21,8 @@ class AuthorProfiles:
     def __init__(self):
         self.llm = LLMSummarizer()
         self._rep_cache = {}
+        self._rep_inflight = {}
+        self._rep_lock = threading.Lock()
         self.timeout = getattr(Config, 'SEMANTIC_SCHOLAR_TIMEOUT', 10)
         self.max_authors = getattr(Config, 'MAX_AUTHOR_PROFILES', 5)
 
@@ -75,16 +79,35 @@ class AuthorProfiles:
         }
 
     def find_representative_work(self, author_name: str) -> dict:
-        """查作者代表作：Semantic Scholar 优先，arXiv 兜底。带缓存"""
+        """查作者代表作：Semantic Scholar 优先，arXiv 兜底。带缓存与在途请求去重"""
         if not author_name:
             return None
         name = author_name.strip()
-        if name in self._rep_cache:
-            return self._rep_cache[name]
-        result = self._ss_representative(name) or self._arxiv_representative(name)
-        if result:
-            self._rep_cache[name] = result
-        return result
+        while True:
+            with self._rep_lock:
+                if name in self._rep_cache:
+                    return self._rep_cache[name]
+                event = self._rep_inflight.get(name)
+                if event is None:
+                    event = threading.Event()
+                    self._rep_inflight[name] = event
+                    is_owner = True
+                else:
+                    is_owner = False
+            if is_owner:
+                break
+            # 同名作者并发查询时等待首个请求完成，避免重复请求外部 API
+            event.wait()
+        try:
+            result = self._ss_representative(name) or self._arxiv_representative(name)
+            if result:
+                with self._rep_lock:
+                    self._rep_cache[name] = result
+            return result
+        finally:
+            with self._rep_lock:
+                self._rep_inflight.pop(name, None)
+            event.set()
 
     def _ss_representative(self, name: str) -> dict:
         """用 Semantic Scholar 查引用数最高的代表作"""
@@ -171,7 +194,7 @@ class AuthorProfiles:
             return None
 
     def build_author_profiles(self, paper: dict, full_text: str = None) -> dict:
-        """组合：解析作者角色 + 为关键作者查代表作"""
+        """组合：解析作者角色 + 并发为关键作者查代表作"""
         roles = self.parse_authors(paper, full_text)
         first_affiliation = roles.get('first_affiliation', '')
 
@@ -183,9 +206,15 @@ class AuthorProfiles:
         author_names = author_names[:self.max_authors]
 
         profiles = {}
-        for a in author_names:
-            rep = self.find_representative_work(a)
-            profiles[a] = rep or {'title': None, 'year': None, 'citation_count': None, 'source': None}
+        if author_names:
+            with ThreadPoolExecutor(max_workers=min(len(author_names), 5)) as pool:
+                rep_futures = {a: pool.submit(self.find_representative_work, a) for a in author_names}
+                for a, fut in rep_futures.items():
+                    try:
+                        rep = fut.result()
+                    except Exception:
+                        rep = None
+                    profiles[a] = rep or {'title': None, 'year': None, 'citation_count': None, 'source': None}
 
         return {
             'first_author': roles.get('first_author', ''),

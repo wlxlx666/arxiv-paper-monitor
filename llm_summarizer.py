@@ -1,5 +1,6 @@
 import json
 import logging
+import threading
 import time
 
 from config import Config
@@ -20,10 +21,24 @@ class LLMSummarizer:
     def __init__(self):
         self.api_key = getattr(Config, 'DEEPSEEK_API_KEY', None)
         self.model = getattr(Config, 'DEEPSEEK_MODEL', 'deepseek-chat')
+        self.base_url = getattr(Config, 'DEEPSEEK_BASE_URL', 'https://api.deepseek.com')
+        self.timeout = getattr(Config, 'LLM_TIMEOUT', 120)
         self.enabled = bool(self.api_key) and OpenAI is not None
+        self._client_instance = None
+        self._client_lock = threading.Lock()
 
     def _client(self):
-        return OpenAI(api_key=self.api_key, base_url="https://api.deepseek.com")
+        """复用同一个客户端（连接池共享，线程安全），避免每次请求重新建连"""
+        if self._client_instance is None:
+            with self._client_lock:
+                if self._client_instance is None:
+                    self._client_instance = OpenAI(
+                        api_key=self.api_key,
+                        base_url=self.base_url,
+                        timeout=self.timeout,
+                        max_retries=0,
+                    )
+        return self._client_instance
 
     def _chat_json(self, system_prompt: str, user_prompt: str) -> dict:
         """调用 DeepSeek，要求返回 JSON，失败重试 2 次"""

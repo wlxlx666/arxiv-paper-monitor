@@ -1,11 +1,6 @@
 arxiv==2.1.1
-apscheduler==3.10.4
 python-dotenv==1.0.0
-schedule==1.2.0        # 轻量级定时任务
 requests>=2.31.0, <2.33.0
-beautifulsoup4==4.12.2
-pandas==2.0.3          # 数据处理（可选）
-loguru==0.7.2          # 更好用的日志
-openai>=1.30.0         # DeepSeek 兼容调用（AI 精读）
-pymupdf>=1.24.0        # PDF 全文提取（AI 精读）
-Pillow>=10.0.0         # 图1图像压缩
+openai>=1.30.0           # DeepSeek 兼容调用（AI 精读）
+pymupdf>=1.24.0, <2.0.0  # PDF 全文提取（AI 精读）；2.x 会额外拉取 onnxruntime 等重依赖
+Pillow>=10.0.0           # 图1图像压缩

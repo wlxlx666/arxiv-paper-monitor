@@ -1,16 +1,42 @@
 import arxiv
 import requests
 import re
+import time
 from datetime import datetime
 from typing import List, Dict
 import logging
 from config import Config
 
+try:
+    import pymupdf as fitz
+except ImportError:  # 兼容旧版 PyMuPDF
+    import fitz
+
 logger = logging.getLogger(__name__)
+
+
+class _TimeoutSession(requests.Session):
+    """给 arxiv 库的 HTTP 请求统一加上超时，避免网络卡死时任务一直挂起"""
+
+    def __init__(self, timeout: int):
+        super().__init__()
+        self._timeout = timeout
+
+    def request(self, method, url, **kwargs):
+        kwargs.setdefault('timeout', self._timeout)
+        return super().request(method, url, **kwargs)
+
 
 class ArxivFetcher:
     def __init__(self):
-        self.client = arxiv.Client()
+        # 单页大小与实际需要的条数一致，避免 arXiv 固定返回 100 条再截断
+        page_size = max(1, int(getattr(Config, 'MAX_RESULTS', 50)))
+        self.client = arxiv.Client(page_size=page_size)
+        self.client._session = _TimeoutSession(getattr(Config, 'ARXIV_TIMEOUT', 60))
+        self._http = requests.Session()
+        self._http.headers.update({
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+        })
         self.keywords = Config.SEARCH_KEYWORDS
         
     def fetch_recent_papers(self, days_back: int = 1, max_results: int = 50, hours_back: int = None) -> List[Dict]:
@@ -89,22 +115,26 @@ class ArxivFetcher:
             return []
     
     def download_pdf(self, paper: Dict) -> bytes:
-        """下载论文 PDF 文件，失败返回 None"""
-        try:
-            headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"}
-            resp = requests.get(paper['pdf_url'], headers=headers, timeout=60)
-            if resp.status_code == 200 and len(resp.content) > 1000:
-                return resp.content
-            logger.warning(f"PDF 下载异常: {paper['pdf_url']} -> HTTP {resp.status_code}")
-            return None
-        except Exception as e:
-            logger.warning(f"PDF 下载失败 {paper['pdf_url']}: {e}")
-            return None
+        """下载论文 PDF 文件，带重试，失败返回 None"""
+        url = paper['pdf_url']
+        timeout = getattr(Config, 'PDF_TIMEOUT', 60)
+        last_err = None
+        for attempt in range(3):
+            try:
+                resp = self._http.get(url, timeout=timeout)
+                if resp.status_code == 200 and len(resp.content) > 1000:
+                    return resp.content
+                last_err = f"HTTP {resp.status_code}"
+            except Exception as e:
+                last_err = str(e)
+            if attempt < 2:
+                time.sleep(1 + attempt)
+        logger.warning(f"PDF 下载失败: {url} -> {last_err}")
+        return None
 
     def extract_text(self, pdf_bytes: bytes) -> str:
         """用 PyMuPDF 提取 PDF 前几页文本，失败返回 None"""
         try:
-            import fitz  # PyMuPDF
             doc = fitz.open(stream=pdf_bytes, filetype="pdf")
             max_pages = getattr(Config, 'PDF_PAGES', 6)
             text = []
@@ -126,15 +156,15 @@ class ArxivFetcher:
             return None
         return self.extract_text(pdf_bytes)
 
-    def extract_figure1(self, paper: Dict) -> Dict:
+    def extract_figure1(self, paper: Dict, pdf_bytes: bytes = None) -> Dict:
         """提取论文图 1：定位图1标题所在页，按布局类型选择提取策略。
-        返回 {content: bytes, caption: 图题文本}，失败返回 None"""
+        返回 {content: bytes, caption: 图题文本}，失败返回 None。
+        pdf_bytes 可由调用方复用已下载的 PDF，避免重复下载"""
         if not getattr(Config, 'EXTRACT_FIGURE1', True):
             return None
         try:
-            import io
-            import fitz  # PyMuPDF
-            pdf_bytes = self.download_pdf(paper)
+            if pdf_bytes is None:
+                pdf_bytes = self.download_pdf(paper)
             if pdf_bytes is None:
                 return None
             doc = fitz.open(stream=pdf_bytes, filetype="pdf")
@@ -142,15 +172,28 @@ class ArxivFetcher:
             # "1" 后不能跟数字（排除 Fig. 10/11/12）。正文引用页通过"嵌入图在caption上方"过滤
             fig_pat = re.compile(r'(?i)fig(?:ure)?\.?\s*1(?![0-9])')
 
+            text_cache = {}
+            spans_cache = {}
+
+            def page_text(pno):
+                if pno not in text_cache:
+                    text_cache[pno] = doc[pno].get_text('text')
+                return text_cache[pno]
+
+            def page_spans(pno):
+                if pno not in spans_cache:
+                    spans_cache[pno] = self._page_spans(doc[pno])
+                return spans_cache[pno]
+
             # 用文本块精确定位图题：遍历每页所有 "Fig. 1" 匹配，找到
             # "caption 上方有嵌入图"的位置（图实际所在处）。用 text 字符索引
             # 匹配文本块，避免 search_for 无法区分同串实例的问题。
             candidates = []
             for pno in range(doc.page_count):
                 page = doc[pno]
-                text = page.get_text('text')
+                text = page_text(pno)
                 for m in fig_pat.finditer(text):
-                    block_info = self._locate_text_block(page, m.start())
+                    block_info = self._locate_text_block(page, m.start(), page_spans(pno))
                     if not block_info:
                         continue
                     cap_y = block_info[1]  # 块顶部 y 坐标
@@ -167,9 +210,9 @@ class ArxivFetcher:
                 # 回退到每个 Fig.1 匹配中"caption 上方区域较大"的第一个
                 for pno in range(doc.page_count):
                     page = doc[pno]
-                    text = page.get_text('text')
+                    text = page_text(pno)
                     for m in fig_pat.finditer(text):
-                        block_info = self._locate_text_block(page, m.start())
+                        block_info = self._locate_text_block(page, m.start(), page_spans(pno))
                         if not block_info:
                             continue
                         cap_y = block_info[1]
@@ -185,7 +228,7 @@ class ArxivFetcher:
 
             has_img_above, pno, m, cap_y = candidates[0]
             page = doc[pno]
-            text = page.get_text('text')
+            text = page_text(pno)
 
             content = None
             if has_img_above:
@@ -241,23 +284,34 @@ class ArxivFetcher:
                     return True
         return False
 
-    def _locate_text_block(self, page, char_offset):
-        """根据文本流中的字符偏移定位所属文本块。
-        返回 (block, block_y_top) 或 None。用 get_text('dict') 获取块/行/span 的精确坐标，
-        避免 search_for 无法区分同字符串多个实例的问题"""
+    def _page_spans(self, page):
+        """一次性取出页面所有文本 span 的 (text, y_top)，供多次字符偏移定位复用"""
+        spans = []
         try:
             d = page.get_text('dict')
-            acc = 0
             for block in d.get('blocks', []):
                 if block.get('type', 0) != 0:  # 0=文本，1=图片
                     continue
                 for line in block.get('lines', []):
                     for span in line.get('spans', []):
-                        span_len = len(span.get('text', ''))
-                        if acc <= char_offset < acc + span_len:
-                            y0 = span.get('bbox', [0, 0, 0, 0])[1]
-                            return (block, y0)
-                        acc += span_len
+                        spans.append((span.get('text', ''), span.get('bbox', [0, 0, 0, 0])[1]))
+        except Exception:
+            return []
+        return spans
+
+    def _locate_text_block(self, page, char_offset, spans=None):
+        """根据文本流中的字符偏移定位所属文本块。
+        返回 (block, block_y_top) 或 None。优先使用页面的 span 缓存，
+        避免对每个 "Fig. 1" 匹配重复解析整页 dict"""
+        try:
+            if spans is None:
+                spans = self._page_spans(page)
+            acc = 0
+            for span_text, y0 in spans:
+                span_len = len(span_text)
+                if acc <= char_offset < acc + span_len:
+                    return (None, y0)
+                acc += span_len
             return None
         except Exception:
             return None
@@ -265,7 +319,6 @@ class ArxivFetcher:
     def _screenshot_above_caption(self, page, cap_y) -> bytes:
         """截图 caption 上方整块区域（用于矢量图为主的图1）。
         用文本块检测排除上方正文，返回 PNG bytes 或 None"""
-        import fitz  # PyMuPDF
         clip_h = max(cap_y - 10, 10)
         if clip_h < 0.15 * page.rect.height:
             return None
@@ -285,7 +338,6 @@ class ArxivFetcher:
         """计算 caption 上方嵌入图显示矩形的并集，作为图1的实际区域。
         返回 (fitz.Rect, coverage) 或 (None, 0)。coverage = 嵌入图显示总面积 / caption 上方区域面积，
         用于判断图1是"嵌入图为主"（coverage 高）还是"矢量图为主"（coverage 低，需截图整个区域）"""
-        import fitz  # PyMuPDF
         imgs = page.get_images(full=True)
         y_min, y_max, x_min, x_max = None, None, None, None
         disp_area = 0

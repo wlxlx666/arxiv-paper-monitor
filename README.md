@@ -100,6 +100,15 @@ arxiv-paper-digest/
 
 ---
 
+## ⚡ 性能与可靠性说明
+
+*   **并发执行**：打分后，全文精读、作者画像、图 1 提取和外部查询全部并发执行；每篇论文的 PDF 只下载一次（正文与图 1 共用）。
+*   **跨天去重**：已成功推送的论文 ID 保存在 `state/seen_ids.json`，由 GitHub Actions 缓存跨天保存；时间窗口重叠时不会重复推送，也不会重复调用 AI。
+*   **超时与重试**：arXiv 查询、PDF 下载、LLM 请求均带超时；PDF 下载失败自动重试；邮件发送失败时任务以非零退出码结束。
+*   **可选环境变量**（GitHub Variables 或 `.env`）：`MAX_WORKERS`（默认 16，并发数）、`LLM_TIMEOUT`（默认 120 秒）、`ARXIV_TIMEOUT` / `PDF_TIMEOUT`（默认 60 秒）、`DEEPSEEK_BASE_URL`（默认 `https://api.deepseek.com`）、`SEEN_IDS_FILE`（默认 `state/seen_ids.json`）。
+
+---
+
 ## ❓ 常见问题 (FAQ)
 
 **Q：为什么收不到邮件？**
